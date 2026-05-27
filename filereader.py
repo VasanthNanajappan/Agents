@@ -17,6 +17,7 @@ else:
 
 model=InferenceClientModel(token=os.getenv("HUGGING_FACE_API"))
 
+
 SESSION_STORE = {}
 
 STOP_WORDS = {
@@ -176,8 +177,49 @@ def retrieve_context(question: str, max_chunks: int = 3) -> str:
             {chunk['content']}
             """
         )
+    
+    compressed_contexts = []
 
-    return "\n\n".join(context_blocks)
+    for block in context_blocks:
+        snippet = get_context_window(block, query_terms)
+        if snippet:
+            return snippet
+
+    return "no valid context found!"
+
+
+def get_context_window(chunk, query, window=2):
+    print("chunk Type",type(chunk))
+    lines = chunk.splitlines()
+    query = query.lower()
+    print("query",query)
+
+    for i, line in enumerate(lines):
+        if query in line.lower():   # exact phrase match
+            start = max(0, i - window)
+            end = min(len(lines), i + window + 1)
+
+            return "\n".join(lines[start:end])
+
+    return ""
+
+
+def merge_ranges(ranges):
+    if not ranges:
+        return []
+
+    ranges.sort()
+    merged = [ranges[0]]
+
+    for start, end in ranges[1:]:
+        last_start, last_end = merged[-1]
+
+        if start <= last_end:
+            merged[-1] = (last_start, max(last_end, end))
+        else:
+            merged.append((start, end))
+
+    return merged
 
 
 agent=CodeAgent(
