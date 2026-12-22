@@ -135,3 +135,6 @@ __pycache__/
 mlartifacts/
 mlflow.db
 general_logs_1000.txt
+
+notes.json
+memory.db
