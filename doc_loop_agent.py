@@ -2,6 +2,7 @@ import json, uuid
 import sqlite3
 from pathlib import Path
 from datetime import datetime
+import os, threading
 
 from langchain.tools import tool
 from langchain_core.messages import SystemMessage,ToolMessage
@@ -13,6 +14,8 @@ from langgraph.types import interrupt, Command
 from typing import Literal
 
 
+LOCK = threading.Lock() 
+
 # ---------- tools (same as your notes agent) ----------
 NOTES_FILE = Path("notes.json")
 
@@ -20,16 +23,20 @@ def load():
     return json.loads(NOTES_FILE.read_text()) if NOTES_FILE.exists() else []
 
 def save(notes):
-    NOTES_FILE.write_text(json.dumps(notes, indent=2))
+    tmp = NOTES_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(notes, indent=2))
+    os.replace(tmp, NOTES_FILE)  # atomic swap: readers never see a half-written file
+
 
 @tool
 def add_note(text: str) -> str:
     """Save a new note. Use when the user wants to remember or jot down something."""
-    notes = load()
-    note = {"id": uuid.uuid4().hex[:6], "text": text.strip(),
-            "created": datetime.now().strftime("%Y-%m-%d %H:%M")}
-    notes.append(note)
-    save(notes)
+    with LOCK:
+        notes = load()
+        note = {"id": uuid.uuid4().hex[:6], "text": text.strip(),
+                "created": datetime.now().strftime("%Y-%m-%d %H:%M")}
+        notes.append(note)
+        save(notes)
     return f"Saved note {note['id']}: {note['text']}"
 
 @tool
@@ -51,11 +58,12 @@ def search_notes(query: str) -> str:
 @tool
 def delete_note(note_id: str) -> str:
     """Delete a note by its 6-character id. Find the id with list_notes or search_notes first."""
-    notes = load()
-    remaining = [n for n in notes if n["id"] != note_id.strip()]
-    if len(remaining) == len(notes):
-        return f"No note with id '{note_id}'."
-    save(remaining)
+    with LOCK:
+        notes = load()
+        remaining = [n for n in notes if n["id"] != note_id.strip()]
+        if len(remaining) == len(notes):
+            return f"No note with id '{note_id}'."
+        save(remaining)
     return f"Deleted note {note_id}."
 
 tools = [add_note, list_notes, search_notes, delete_note]
