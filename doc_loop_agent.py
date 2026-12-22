@@ -4,11 +4,13 @@ from pathlib import Path
 from datetime import datetime
 
 from langchain.tools import tool
-from langchain_core.messages import SystemMessage
+from langchain_core.messages import SystemMessage,ToolMessage
 from langchain_ollama import ChatOllama
 from langgraph.graph import StateGraph, MessagesState, START, END
 from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.types import interrupt, Command
+from typing import Literal
 
 
 # ---------- tools (same as your notes agent) ----------
@@ -76,13 +78,40 @@ def call_model(state: MessagesState) -> dict:
 
 tool_node = ToolNode(tools)                              # runs the tool calls in the last AI message
 
+def route_after_model(state: MessagesState) -> str:
+    last = state["messages"][-1]
+    if not getattr(last, "tool_calls", None):
+        return END
+    if any(tc["name"] == "delete_note" for tc in last.tool_calls):
+        return "approve"
+    return "tools"
+
+def approve(state: MessagesState) -> Command[Literal["tools", "model"]]:
+    last = state["messages"][-1]
+    pending = [tc["args"] for tc in last.tool_calls if tc["name"] == "delete_note"]
+
+    # Graph PAUSES here. The value you pass is shown to the caller.
+    decision = interrupt({"action": "delete_note", "requests": pending})
+
+    if decision is True:
+        return Command(goto="tools")                      # approved: run the tools
+
+    # Rejected: every tool call needs a matching ToolMessage, or the model API breaks.
+    rejections = [
+        ToolMessage(content="The user rejected this action. Do not retry it.",
+                    tool_call_id=tc["id"])
+        for tc in last.tool_calls
+    ]
+    return Command(goto="model", update={"messages": rejections})
+
 # ---------- graph ----------
 builder = StateGraph(MessagesState)
 builder.add_node("model", call_model)
 builder.add_node("tools", tool_node)
+builder.add_node("approve", approve)
 
 builder.add_edge(START, "model")
-builder.add_conditional_edges("model", tools_condition)  # → "tools" if tool calls, else END
+builder.add_conditional_edges("model", route_after_model, ["approve", "tools", END])
 builder.add_edge("tools", "model")                       # the loop
 
 
@@ -94,16 +123,34 @@ graph = builder.compile(checkpointer=checkpointer)
 # ---------- run (interactive terminal) ----------
 cfg = {"configurable": {"thread_id": "user-1"}}
 
-def ask(text: str, trace: bool = False) -> None:
+def ask(text, trace: bool = False) -> None:
+    run(graph.stream({"messages": [("user", text)]}, cfg, stream_mode="updates"), trace)
+
+    # After the stream ends, check whether the graph is paused waiting for a human.
+    while True:
+        snap = graph.get_state(cfg)
+        if not snap.next:                      # nothing pending: finished
+            break
+        payload = snap.tasks[0].interrupts[0].value
+        print(f"\n  APPROVAL NEEDED: {payload['action']} {payload['requests']}")
+        answer = input("  approve? (y/n) > ").strip().lower()
+        run(graph.stream(Command(resume=(answer == "y")), cfg, stream_mode="updates"), trace)
+
+
+def run(stream, trace: bool) -> None:
     final = None
-    for chunk in graph.stream({"messages": [("user", text)]}, cfg, stream_mode="updates"):
+    for chunk in stream:
         for node, update in chunk.items():
+            if node == "__interrupt__":        # pause marker, not a node update
+                continue
+            if not update:              # <-- add this: nodes that return no state update
+                continue
             for m in update["messages"]:
                 if trace:
                     print(f"--- node: {node}")
                     m.pretty_print()
                 elif node == "tools":
-                    print(f"  [tool result] {m.content}")          # compact tool activity
+                    print(f"  [tool result] {m.content}")
                 elif getattr(m, "tool_calls", None):
                     for tc in m.tool_calls:
                         print(f"  [tool call] {tc['name']}({tc['args']})")
@@ -151,7 +198,7 @@ def main() -> None:
                     break
             print()
             continue
-        
+
         try:
             ask(user, trace)
         except Exception as e:                      # e.g. Ollama not running, model missing
