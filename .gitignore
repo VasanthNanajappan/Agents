@@ -138,3 +138,5 @@ general_logs_1000.txt
 
 notes.json
 memory.db
+
+chroma_db

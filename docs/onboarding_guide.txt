@@ -1,0 +1,11 @@
+New Developer Onboarding Guide
+
+Day 1: Get your laptop, set up your email, and join the #engineering channel.
+Day 2: Clone the main repository and run the setup script. The project uses
+Python 3.11 and PostgreSQL 15.
+Day 3: Pick a "good first issue" from the tracker and open your first pull request.
+
+Code review rules: every pull request needs at least 2 approvals. Tests must
+pass in CI before merging. Deployments happen every Tuesday and Thursday at
+14:00 UTC. Production incidents are reported in the #incidents channel and the
+on-call engineer responds within 15 minutes.
