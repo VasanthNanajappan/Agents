@@ -87,6 +87,7 @@ def add_document(name: str, text: str) -> str:
         chunks = splitter.split_documents(
             [Document(page_content=text, metadata={"source": name})])
         store.add_documents(chunks, ids=[f"{name}::{i}" for i in range(len(chunks))])
+        clear_cache()
     return f"Added {name} ({len(chunks)} chunks)."
 
 
@@ -102,6 +103,7 @@ def delete_document(name: str) -> str:
             return f"{name} not found."
         store.delete(ids=ids)
         (DOCS / name).unlink(missing_ok=True)
+        clear_cache()
     return f"Deleted {name} ({len(ids)} chunks)."
 
 
@@ -128,16 +130,76 @@ SYSTEM = SystemMessage(
     "When the user asks for several independent actions, call all the tools in one go."
 )
 
+
+# ---------- Semantic answer cache ----------
+CACHE_ON = True
+CACHE_THRESHOLD = 0.30        # cosine distance: lower = stricter. TUNE THIS.
+CACHE_TTL = 24 * 3600         # seconds before a cached answer expires
+NO_CACHE_PHRASES = ["don't know", "do not know", "couldn't find", "could not find",
+                    "not mentioned", "no information"]
+THINK = re.compile(r"<think>.*?</think>", re.S)
+
+cache = Chroma(collection_name="answer_cache", embedding_function=emb,
+               persist_directory="chroma_db",
+               collection_metadata={"hnsw:space": "cosine"})   # new collection, so no re-ingest needed
+
+def clear_cache():
+    ids = cache.get()["ids"]
+    if ids:
+        cache.delete(ids=ids)
+
+def cache_lookup(state: MessagesState):
+    msgs = state["messages"]
+    if not CACHE_ON or len(msgs) != 1:          # only the FIRST message of a thread (see note below)
+        return {}
+    q = msgs[0].content.strip().lower()
+    hits = cache.similarity_search_with_score(q, k=1)
+    print("hits",hits)
+    if hits:
+        doc, dist = hits[0]
+        print("Doc",doc)
+        print("Dist",dist)
+        age = time.time() - doc.metadata["ts"]
+        log(f"cache nearest distance={dist:.3f} age={age:.0f}s")
+        if dist <= CACHE_THRESHOLD and age < CACHE_TTL:
+            return {"messages": [AIMessage(doc.metadata["answer"],
+                                           additional_kwargs={"cached": True})]}
+    return {}
+
+def route_after_cache(state: MessagesState):
+    return END if isinstance(state["messages"][-1], AIMessage) else "model"
+
+def cache_store(state: MessagesState):
+    msgs = state["messages"]
+    if not CACHE_ON or sum(isinstance(m, HumanMessage) for m in msgs) != 1:
+        return {}
+    called = {c["name"] for m in msgs if isinstance(m, AIMessage) for c in m.tool_calls}
+    answer = THINK.sub("", msgs[-1].content).strip()
+    refused = any(p in answer.lower().replace("\u2019", "'") for p in NO_CACHE_PHRASES)
+    if called == {"search_docs"} and answer and not refused:   # only pure doc answers
+        cache.add_documents([Document(page_content=msgs[0].content.strip().lower(),
+                                      metadata={"answer": answer, "ts": time.time()})])
+        log("cache stored")
+    return {}
+
+
 # ---------- 4. Graph ----------
 def call_model(state: MessagesState):
     return {"messages": [llm.invoke([SYSTEM] + state["messages"])]}
 
 builder = StateGraph(MessagesState)
+builder.add_node("cache_lookup", cache_lookup)
 builder.add_node("model", call_model)
 builder.add_node("tools", ToolNode(tools))
-builder.add_edge(START, "model")
-builder.add_conditional_edges("model", tools_condition)   # tool call -> "tools", else END
+builder.add_node("cache_store", cache_store)
+
+
+builder.add_edge(START, "cache_lookup")
+builder.add_conditional_edges("cache_lookup", route_after_cache, ["model", END])
+builder.add_conditional_edges("model", tools_condition, {"tools": "tools", END: "cache_store"})
 builder.add_edge("tools", "model")
+builder.add_edge("cache_store", END)
+
 
 conn = sqlite3.connect("rag_memory.db", check_same_thread=False)
 graph = builder.compile(checkpointer=SqliteSaver(conn))
@@ -310,12 +372,18 @@ while True:
     q = input("\nYou: ").strip()
     if q.lower() in ("exit", "quit"):
         break
-    for chunk in graph.stream({"messages": [HumanMessage(q)]}, cfg,
-                              stream_mode="updates"):
+    if q == "/new":
+        cfg["configurable"]["thread_id"] = uuid.uuid4().hex
+        print("  new conversation started")
+        continue
+    for chunk in graph.stream({"messages": [HumanMessage(q)]}, cfg, stream_mode="updates"):
         for node, update in chunk.items():
+            if not update or "messages" not in update:      # ← add this
+                continue
             msg = update["messages"][-1]
             if node == "model" and msg.tool_calls:
-                 for tc in msg.tool_calls:
+                for tc in msg.tool_calls:
                     print(f"  [calling] {tc['name']} {tc['args']}")
-            elif node == "model":
-                print(f"\nAgent: {msg.content}")
+            elif node in ("model", "cache_lookup"):
+                tag = " (cached)" if msg.additional_kwargs.get("cached") else ""
+                print(f"\nAgent{tag}: {msg.content}")
