@@ -1,1 +1,0 @@
-VPN access needs manager approval
