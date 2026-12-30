@@ -203,8 +203,8 @@ def approve(state: MessagesState) -> Command[Literal["tools", "cache_store"]]:
 
 # ---------- Semantic answer cache ----------
 CACHE_ON = True
-CACHE_PREFIX = ""             # try "search_query: " later (clear the cache if you change it)
-CACHE_THRESHOLD = 0.30        # cosine distance: lower = stricter. TUNE THIS.
+CACHE_PREFIX = ""             
+CACHE_THRESHOLD = 0.30       
 CACHE_TTL = 24 * 3600
 MIN_WORDS = 2                 # "leave rules" = 2 words
 NO_CACHE_PHRASES = ["don't know", "do not know", "couldn't find", "could not find",
@@ -316,7 +316,7 @@ cfg = {
     "configurable": {"thread_id": "rag-2"},
     "callbacks": [CallbackHandler()],
     "metadata": {
-        "langfuse_session_id": "rag-1",      # groups all turns of one conversation
+        "langfuse_session_id": "rag-1",     
         "langfuse_tags": ["chat"],
     },
 }
