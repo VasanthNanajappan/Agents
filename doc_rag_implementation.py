@@ -1,4 +1,5 @@
 import os
+import math
 from pathlib import Path
 import sqlite3
 import threading
@@ -67,14 +68,68 @@ if not store.get(limit=1)["ids"]:                       # empty = first run
     store.add_documents(chunks)
     print(f"Ingested {len(docs)} files -> {len(chunks)} chunks")
 
+
+
+# ---------- Hybrid retrieval: vector + BM25 keyword, merged with RRF ----------
+HYBRID = True      # set False to compare against plain vector search
+POOL = 10          # candidates taken from each search before merging
+
+def tokenize(text):
+    # keeps "3.11" as one token
+    return re.findall(r"\w+(?:\.\w+)*", text.lower())
+
+def bm25_scores(query, docs_tokens, k1=1.5, b=0.75):
+    N = len(docs_tokens)
+    avg = sum(len(d) for d in docs_tokens) / N
+    df = Counter(t for d in docs_tokens for t in set(d))
+    q = set(tokenize(query))
+    out = []
+    for d in docs_tokens:
+        tf, s = Counter(d), 0.0
+        for t in q:
+            if t in tf:
+                idf = math.log(1 + (N - df[t] + 0.5) / (df[t] + 0.5))
+                s += idf * tf[t] * (k1 + 1) / (tf[t] + k1 * (1 - b + b * len(d) / avg))
+        out.append(s)
+    return out
+
+def rrf(rank_lists, k=60):
+    score = {}
+    for lst in rank_lists:
+        for r, key in enumerate(lst, 1):
+            score[key] = score.get(key, 0) + 1 / (k + r)
+    return sorted(score, key=score.get, reverse=True)
+
+def retrieve(query, k=4):
+    vec = store.similarity_search(query, k=POOL)
+    vec_keys = [(d.metadata["source"], d.page_content) for d in vec]
+    if not HYBRID:
+        return [{"source": s, "text": t} for s, t in vec_keys[:k]]
+
+    data = store.get()                                   # all chunks, so it is never stale
+    texts, metas = data["documents"], data["metadatas"]
+    kw_keys = []
+    if texts:
+        scores = bm25_scores(query, [tokenize(t) for t in texts])
+        order = sorted((i for i, s in enumerate(scores) if s > 0),
+                       key=lambda i: scores[i], reverse=True)[:POOL]
+        kw_keys = [(metas[i]["source"], texts[i]) for i in order]
+
+    merged = rrf([vec_keys, kw_keys])[:k]
+    log(f"vector={[s for s, _ in vec_keys[:k]]} keyword={[s for s, _ in kw_keys[:k]]}"
+        f" -> hybrid={[s for s, _ in merged]}")
+    return [{"source": s, "text": t} for s, t in merged]
+
+
+
 # ---------- 3. Retrieval tool ----------
 @tool
 def search_docs(query: str) -> str:
     """Search the user's documents. Use a short, specific query."""
-    hits = store.similarity_search(query, k=4)
+    hits = retrieve(query, k=4)
     if not hits:
         return "No relevant passages found."
-    return "\n\n".join(f"[{d.metadata['source']}]\n{d.page_content}" for d in hits)
+    return "\n\n".join(f"[{h['source']}]\n{h['text']}" for h in hits)
 
 # ------------- Other tools -----------------
 @tool
@@ -173,13 +228,39 @@ def output_guard(state: MessagesState):
                                        additional_kwargs={"guard": True})]}
     return {}
 
+
+SMALLTALK = re.compile(r"^\s*(hi|hello|hey|thanks|thank you|ok|okay|bye|good (morning|evening))\b", re.I)
+
+def needs_search(state):
+    msgs = state["messages"]
+    i = max(j for j, m in enumerate(msgs) if isinstance(m, HumanMessage))
+    called_any = any(isinstance(m, AIMessage) and m.tool_calls for m in msgs[i:])
+    return not called_any and not SMALLTALK.search(msgs[i].content)
+
+def force_search(state: MessagesState):
+    msgs = state["messages"]
+    last = msgs[-1]
+    q = next(m.content for m in reversed(msgs) if isinstance(m, HumanMessage))
+    log("model skipped search -> forcing search_docs")
+    call = {"name": "search_docs", "args": {"query": q}, "id": uuid.uuid4().hex}
+    return {"messages": [AIMessage(content="", tool_calls=[call], id=last.id)]}
+
 def route_after_model(state: MessagesState):
-    calls = getattr(state["messages"][-1], "tool_calls", None)
-    if not calls:
-        return "output_guard"
-    if any(c["name"] in DANGEROUS for c in calls):
+    last = state["messages"][-1]
+    if not last.tool_calls:
+        return "force_search" if needs_search(state) else "output_guard"
+    if any(c["name"] in DANGEROUS for c in last.tool_calls):
         return "approve"
     return "tools"
+
+
+# def route_after_model(state: MessagesState):
+#     calls = getattr(state["messages"][-1], "tool_calls", None)
+#     if not calls:
+#         return "output_guard"
+#     if any(c["name"] in DANGEROUS for c in calls):
+#         return "approve"
+#     return "tools"
 
 def approve(state: MessagesState) -> Command[Literal["tools", "cache_store"]]:
     last = state["messages"][-1]
@@ -293,13 +374,15 @@ builder.add_node("approve",approve)
 builder.add_node("tools", ToolNode(tools))
 builder.add_node("output_guard",output_guard)
 builder.add_node("cache_store", cache_store)
+builder.add_node("force_search", force_search)
 
 
 builder.add_edge(START, "input_guard")
 builder.add_conditional_edges("input_guard", route_after_input, ["cache_lookup", END])
 builder.add_conditional_edges("cache_lookup",route_after_cache,["model",END])
-builder.add_conditional_edges("model",route_after_model,["approve","tools","output_guard"])
+builder.add_conditional_edges("model",route_after_model,["approve","tools","output_guard","force_search"])
 builder.add_edge("tools","model")
+builder.add_edge("force_search", "tools")
 builder.add_edge("output_guard","cache_store")
 builder.add_edge("cache_store",END)
 
